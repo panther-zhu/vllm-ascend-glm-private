@@ -11,7 +11,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata, DCPGatherContext
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.hisparse import c8
@@ -1093,6 +1093,75 @@ def test_two_bank_fusion_accepts_pcp_prefill_metadata(monkeypatch, pcp_enabled, 
     assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary)
 
 
+@pytest.mark.parametrize("actual_tokens,input_tokens", [(2, 4), (0, 4), (0, 0)])
+def test_pcp_loop_second_pass_orders_history_and_weight_gathers(monkeypatch, actual_tokens, input_tokens):
+    events = []
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.pcp_enabled = True
+    impl.is_pcp_decode_sharded = False
+    impl.dcp_group = object()
+    impl.qk_rope_head_dim = 64
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.sfa_qsfa_tile_size = 128
+    impl.topk_indices_buffer = torch.zeros(4, 1, dtype=torch.int32)
+    impl._parallel_o_proj = SimpleNamespace(uses_full_weight=True, all_gather_weights=lambda: events.append("weights"))
+    impl._prefetch_o_proj_in_preprocess = Mock()
+    impl._get_sfa_kv_slot_mapping = Mock(return_value=torch.arange(4))
+    query = torch.ones(4, 1, 4)
+    impl.preprocess_kv_reuse = Mock(return_value=(query, query))
+    impl._v_up_proj = lambda value: value.flatten(1)
+
+    def project(value, output):
+        events.append("project")
+        output.copy_(value)
+
+    def gather(value, *, dim, split_sizes):
+        events.append("history")
+        handle = SimpleNamespace(wait=lambda: events.append("wait"))
+        return DCPGatherContext(value, handle, None, split_sizes)
+
+    impl._finalize_o_proj = project
+    impl._start_dcp_gather = gather
+    source = Mock(impl=impl)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = loop_module.LoopKVCache(source, "loop", 128, config)
+    cache.kv_cache = (torch.empty(1),)
+    main_cache = (torch.arange(8).view(2, 4),)
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.num_actual_tokens = actual_tokens
+    metadata.num_input_tokens = input_tokens
+    metadata.pcp_has_global_prefill = metadata.uses_pcp_sharded_layout = True
+    metadata.num_prefills = int(actual_tokens > 0)
+    metadata.catlass_csa_batch = None
+    metadata.cos = metadata.sin = torch.ones(4, 1, 1, 4)
+    metadata.dcp_context = SimpleNamespace(
+        kv_gather_block_ids=torch.tensor([1]), kv_gather_block_table=torch.tensor([[0]]), gather_context=None
+    )
+    window = SimpleNamespace()
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": window}))
+
+    def attend(impl, q, rope, kv_cache, meta, local_meta):
+        (history,) = impl._finish_dcp_kv_gather(kv_cache, meta)
+        torch.testing.assert_close(history, main_cache[0][1:])
+        events.append("attention")
+        return q
+
+    monkeypatch.setattr(cache, "_attend_dcp", attend)
+    output = cache.attend(torch.zeros(4, 4), main_cache, metadata, torch.empty(4, 4))
+    impl._prefetch_o_proj_in_preprocess.assert_not_called()
+    if input_tokens:
+        expected = ["history", "wait", "weights"]
+        if actual_tokens:
+            expected.append("attention")
+        assert events == [*expected, "project"]
+    else:
+        assert events == []
+        impl.preprocess_kv_reuse.assert_not_called()
+    assert metadata.dcp_context.gather_context is None
+    torch.testing.assert_close(output[actual_tokens:], torch.zeros_like(output[actual_tokens:]))
+
+
 @pytest.mark.parametrize("actual_tokens", [0, 3])
 def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeypatch, actual_tokens):
     query = torch.zeros(4, 64, 512, dtype=torch.bfloat16)
@@ -1144,6 +1213,8 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
     )
     cache.attend(torch.zeros(4, 8), main_cache, metadata, torch.empty(4, 8))
     impl._get_sfa_kv_slot_mapping.assert_called_once_with(window)
+    impl._prefetch_o_proj_in_preprocess.assert_called_once_with()
+    impl._prefetch_o_proj_before_attention.assert_not_called()
     assert impl.preprocess_kv_reuse.call_args.kwargs["slot_mapping"] is slots
     assert impl.preprocess_kv_reuse.call_args.kwargs["target_cache"] is window_cache
     if actual_tokens:

@@ -792,14 +792,14 @@ class LoopKVCache(AscendMLAAttention):
                 slot_mapping=slots,
                 attn_metadata=local_metadata,
             )
-        impl._prefetch_o_proj_in_preprocess()
-        if gather_kv and isinstance(impl, AscendSFADCPImpl):
-            # Pass 1 consumed its gather. Supply the main history again on every
-            # PCP rank, including ranks that will skip local window attention.
-            impl._record_dcp_kv_gather_context(main_cache, metadata)
-        # DCP must finish the history gather before launching the weight
-        # collective. Empty query ranks must join it before returning too.
-        impl._prefetch_o_proj_before_attention(metadata)
+        if isinstance(impl, AscendSFADCPImpl):
+            # Pass 1 consumed its gather. Re-register history before the weight
+            # collective, including on ranks with only padded query rows.
+            if gather_kv:
+                impl._record_dcp_kv_gather_context(main_cache, metadata)
+            impl._prefetch_o_proj_before_attention(metadata)
+        else:
+            impl._prefetch_o_proj_in_preprocess()
         if num_tokens == 0:
             latent_output = torch.zeros_like(q_latent)
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
