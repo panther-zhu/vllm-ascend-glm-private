@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +9,7 @@ import torch
 from test_glm54_model import config
 
 from vllm_ascend.attention import sfa_v1
-from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
@@ -52,26 +53,33 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
     impl._q_proj_and_k_up_proj = Mock(return_value=(query, query))
     impl.rope_single = Mock(return_value=query)
     impl._exec_kv_local = Mock(return_value=(None, None))
-    impl._start_o_proj_weight_gather = Mock()
+    operations = []
+    projection = Mock(uses_full_weight=prefill)
+    projection.batch.return_value = nullcontext()
+    projection.all_gather_weights.side_effect = lambda: operations.append("weight")
+    impl._parallel_o_proj = projection
     impl._v_up_proj = lambda value: value.flatten(1)
     impl._finalize_o_proj = lambda value, out: out.copy_(value)
-    impl._record_dcp_kv_gather_context = Mock()
+
+    def start_history(cache, metadata):
+        operations.append("history")
+        metadata.dcp_context.gather_context = Mock()
+        metadata.dcp_context.gather_context.wait.side_effect = lambda: operations.append("wait")
+
+    impl._record_dcp_kv_gather_context = Mock(side_effect=start_history)
     main_cache = (torch.empty(1),)
-    source = Mock(impl=impl)
+    source = Mock(impl=impl, layer_name="main", kv_cache=main_cache)
     cache = LoopKVCache(
         source, "window", 128, SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     )
     cache.kv_cache = (torch.empty(1),)
-    main = SimpleNamespace(
-        num_actual_tokens=num_actual,
-        num_input_tokens=2,
-        uses_pcp_sharded_layout=True,
-        num_prefills=int(prefill and num_actual > 0),
-        pcp_has_global_prefill=prefill,
-        catlass_csa_batch=None,
-        cos=hidden,
-        sin=hidden,
-    )
+    main = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    main.num_actual_tokens, main.num_input_tokens = num_actual, 2
+    main.uses_pcp_sharded_layout = True
+    main.num_prefills = int(prefill and num_actual > 0)
+    main.pcp_has_global_prefill = prefill
+    main.catlass_csa_batch = None
+    main.dcp_context = SimpleNamespace(kv_gather_block_ids=torch.tensor([1]) if prefill else None)
     # Mixed step: decode row 0 is replicated, the two prefill rows have different owners.
     slots = torch.tensor([8, 11, -1, 15] if num_actual else [-1, -1, 11, 15])
     window = AscendSFAMetadata.__new__(AscendSFAMetadata)
@@ -80,25 +88,31 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
     window.num_decode_tokens = min(num_actual, 1) if prefill else 2
     window.uses_pcp_sharded_layout = True
     window.num_prefills, window.pcp_has_global_prefill = main.num_prefills, prefill
-    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"window": window}))
+    window.cos = window.sin = hidden
+    context = SimpleNamespace(attn_metadata={"main": main, "window": window})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
     monkeypatch.setattr(sfa_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(sfa_v1, "all_gather_async", lambda value, _: (torch.cat([value, value]), None))
     attend = Mock(return_value=query)
     monkeypatch.setattr(cache, "_attend_dcp", attend)
     output = torch.empty_like(hidden)
-    cache.attend(hidden, main_cache, main, output)
+    cache.impl.forward("window", hidden, cache.kv_cache, window, output)
+    projection.batch.assert_called_once_with(needs_global_metadata=prefill, has_prefill=prefill)
+    assert operations == (["history", "wait", "weight"] if prefill else [])
     _, _, _, written_cache, written_slots, written_metadata = impl._exec_kv_local.call_args.args
     assert written_cache is cache.kv_cache and written_metadata is window
     expected_slots = slots[[0, 1, 3]] if prefill and num_actual else slots
     torch.testing.assert_close(written_slots, expected_slots if prefill else slots[:2])
     if prefill:
-        impl._record_dcp_kv_gather_context.assert_called_once_with(main_cache, main)
+        impl._record_dcp_kv_gather_context.assert_called_once()
+        assert impl._record_dcp_kv_gather_context.call_args.args[0] is main_cache
     else:
         impl._record_dcp_kv_gather_context.assert_not_called()
     if num_actual:
         attend.assert_called_once()
         assert attend.call_args.args[3] is main_cache
-        assert attend.call_args.args[4] is main and attend.call_args.args[5] is window
+        assert attend.call_args.args[4].dcp_context is main.dcp_context
+        assert attend.call_args.args[5] is window
     else:
         attend.assert_not_called()
     torch.testing.assert_close(output, hidden if num_actual else torch.zeros_like(hidden))
@@ -129,7 +143,8 @@ def test_empty_pcp_rank_still_gathers_window_kv_and_projects_output(monkeypatch)
     impl = SimpleNamespace(pcp_enabled=True, is_pcp_decode_sharded=True)
     impl._get_sfa_kv_slot_mapping = Mock(return_value=torch.arange(32))
     impl.preprocess_kv_reuse = Mock(return_value=(torch.zeros(4, 2, 8), torch.zeros(4, 2, 4)))
-    impl._start_o_proj_weight_gather = Mock()
+    impl._prefetch_o_proj_in_preprocess = Mock()
+    impl._prefetch_o_proj_before_attention = Mock()
     impl._v_up_proj = Mock(side_effect=lambda value: value.flatten(1))
     impl._finalize_o_proj = Mock(side_effect=lambda value, output: output.copy_(value))
     source = Mock(impl=impl)

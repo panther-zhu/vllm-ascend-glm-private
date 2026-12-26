@@ -102,7 +102,8 @@ def test_loop_routes_int8_to_quantized_two_bank_with_independent_window(monkeypa
         pcp_enabled=False,
         topk_indices_buffer=torch.zeros(2, 128, dtype=torch.int32),
         scale=576**-0.5,
-        _start_o_proj_weight_gather=Mock(),
+        _prefetch_o_proj_in_preprocess=Mock(),
+        _prefetch_o_proj_before_attention=Mock(),
         _v_up_proj=lambda value: value.flatten(1),
         _finalize_o_proj=lambda value, output: output.copy_(value),
     )
