@@ -1083,9 +1083,10 @@ class AscendConfig:
             quant_config,
             # Some ModelSlim checkpoints describe only the INT8 projection,
             # not indexer.quant_type. Treat it as C8 only when explicitly
-            # requested; W8A8 projection alone does not imply a C8 cache.
+            # requested on hardware with the INT8 lightning-indexer C8 path;
+            # W8A8 projection alone does not imply a C8 cache.
             ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            if get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
             and vllm_config.attention_config.indexer_kv_dtype == "int8"
             else ("INT8_DYNAMIC", "W8A8_MXFP8"),
         )
@@ -1484,7 +1485,7 @@ class AscendConfig:
             # A projection's quantization does not override an explicit
             # indexer cache rollback, such as quant_type="FLOAT".
             if (
-                get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+                get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
                 and matched_suffix == ".indexer.wq_b.weight"
                 and f"{layer_name}.indexer.quant_type" in quant_description
             ):

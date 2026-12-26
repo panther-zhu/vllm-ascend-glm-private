@@ -150,6 +150,10 @@ class HardwareCapability(Enum):
     KDA_INT8_QUANT_OVERLAP = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # Base INT8 lightning-indexer C8 cache (INT8 Q/K + FP16 scales) through the
+    # QuantLightningIndexer kernel shared by A2/A3. A3-only native v2, DCP and
+    # fused-store paths remain gated by NATIVE_INT8_SPARSE.
+    SPARSE_LI_C8 = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -405,6 +409,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.PAGED_ATTENTION,
         HardwareCapability.RUNTIME_CUSTOM_OPS,
         HardwareCapability.SFA_NOPE_PROLOG_V3,
+        HardwareCapability.SPARSE_LI_C8,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
         HardwareCapability.SCATTER_ND_STRIDED_CACHE_STORE,
         HardwareCapability.STANDARD_MAMBA_PATCH,

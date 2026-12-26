@@ -1,0 +1,7 @@
+pr: 255
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 W8A8C8 users on Ascend A2 can now enable an INT8 lightning
+      indexer KV cache with `--attention_config.indexer_kv_dtype int8`.
+      The cache can be enabled independently of `enable_sparse_sfa_c8`.

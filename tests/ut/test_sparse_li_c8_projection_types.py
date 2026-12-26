@@ -29,7 +29,9 @@ class _RemoveLayerIndexImport(ast.NodeTransformer):
         return node
 
 
-def load_sparse_config_type(use_int8_adaptor=True):
+def load_sparse_config_type(use_int8_adaptor=True, use_sparse_li_c8=None):
+    if use_sparse_li_c8 is None:
+        use_sparse_li_c8 = use_int8_adaptor
     source = Path(__file__).resolve().parents[2] / "vllm_ascend/ascend_config.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     config = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendConfig")
@@ -66,18 +68,29 @@ def load_sparse_config_type(use_int8_adaptor=True):
     config.body = [configure, *kept_methods]
     config.decorator_list = []
     module = _RemoveLayerIndexImport().visit(ast.Module(body=[config], type_ignores=[]))
+    native_int8_sparse = object()
+    sparse_li_c8 = object()
+    capability_support = {
+        native_int8_sparse: use_int8_adaptor,
+        sparse_li_c8: use_sparse_li_c8,
+    }
     namespace = {
         "Any": Any,
         "extract_layer_index": extract_layer_index,
-        "HardwareCapability": SimpleNamespace(NATIVE_INT8_SPARSE=object()),
-        "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda capability: use_int8_adaptor),
+        "HardwareCapability": SimpleNamespace(
+            NATIVE_INT8_SPARSE=native_int8_sparse,
+            SPARSE_LI_C8=sparse_li_c8,
+        ),
+        "get_current_hardware_profile": lambda: SimpleNamespace(
+            supports=lambda capability: capability_support[capability]
+        ),
     }
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     return namespace["AscendConfig"]
 
 
-def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True):
-    config = load_sparse_config_type(use_int8_adaptor)()
+def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True, use_sparse_li_c8=None):
+    config = load_sparse_config_type(use_int8_adaptor, use_sparse_li_c8)()
     config.configure(
         SimpleNamespace(
             quant_config=SimpleNamespace(quant_description=description),
@@ -91,12 +104,42 @@ def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True
 class TestSparseLIC8ProjectionTypes(unittest.TestCase):
     def test_a5_keeps_original_projection_and_explicit_type_resolution(self):
         prefix = "model.layers.3.self_attn.indexer"
-        config = make_config({f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"}, use_int8_adaptor=False)
+        config = make_config(
+            {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"},
+            use_int8_adaptor=False,
+            use_sparse_li_c8=False,
+        )
         self.assertFalse(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
         config = make_config(
-            {f"{prefix}.quant_type": "FLOAT", f"{prefix}.wq_b.weight": "W8A8_MXFP8"}, use_int8_adaptor=False
+            {f"{prefix}.quant_type": "FLOAT", f"{prefix}.wq_b.weight": "W8A8_MXFP8"},
+            use_int8_adaptor=False,
+            use_sparse_li_c8=False,
         )
         self.assertTrue(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
+
+    def test_a2_accepts_dynamic_int8_indexer_when_int8_li_cache_requested(self):
+        prefix = "language_model.model.layers.3.self_attn.indexer"
+        config = make_config(
+            {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"},
+            use_int8_adaptor=False,
+            use_sparse_li_c8=True,
+        )
+        self.assertTrue(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
+        # Explicit indexer rollbacks still take precedence on A2.
+        config = make_config(
+            {f"{prefix}.quant_type": "FLOAT", f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"},
+            use_int8_adaptor=False,
+            use_sparse_li_c8=True,
+        )
+        self.assertFalse(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
+        # Still opt-in: requesting int8 is required for W8A8_DYNAMIC projections.
+        config = make_config(
+            {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"},
+            dtype="bfloat16",
+            use_int8_adaptor=False,
+            use_sparse_li_c8=True,
+        )
+        self.assertFalse(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
 
     def test_delivered_a3_checkpoint_selects_all_24_dynamic_int8_indexers(self):
         layers = [*range(3, 92, 4), 92]
