@@ -92,6 +92,44 @@ def test_sharded_pcp_draft_prefill_captures_uniform_model_forward(decode_query_l
     assert manager.cudagraph_mode == expected
 
 
+@pytest.mark.parametrize(
+    ("device_type", "pcp_size", "mode", "expected"),
+    [
+        ("A2", 1, "FULL", "FULL_DECODE_ONLY"),
+        ("A2", 1, "FULL_AND_PIECEWISE", "FULL_AND_PIECEWISE"),
+        ("A2", 1, "FULL_DECODE_ONLY", "FULL_DECODE_ONLY"),
+        ("A2", 1, "PIECEWISE", "PIECEWISE"),
+        ("A2", 1, "NONE", "NONE"),
+        ("A2", 2, "FULL", "FULL_DECODE_ONLY"),
+        ("A3", 1, "FULL", "FULL"),
+        ("A5", 1, "FULL", "FULL"),
+    ],
+)
+def test_a2_draft_prefill_skips_full_mixed_graph(device_type, pcp_size, mode, expected):
+    """A2 MoE all-to-all dispatch cannot be captured in a draft prefill FULL graph."""
+    from vllm_ascend.device.device_config import AscendDeviceType
+
+    with (
+        patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
+        patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=False),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
+            return_value=[4],
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.get_ascend_device_type",
+            return_value=AscendDeviceType[device_type],
+        ),
+    ):
+        manager = AutoRegressiveAclGraphManager(
+            _graph_config(pcp_size=pcp_size),
+            torch.device("cpu"),
+            CUDAGraphMode[mode],
+            **_query_shape(2),
+        )
+    assert manager.cudagraph_mode == CUDAGraphMode[expected]
+
+
 def test_init_draft_decode_graph():
     """Verify initialization for the draft decode graph."""
     with (

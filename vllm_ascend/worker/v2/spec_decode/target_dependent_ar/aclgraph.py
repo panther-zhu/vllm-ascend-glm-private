@@ -30,6 +30,7 @@ from vllm_ascend.compilation.acl_graph import (
     update_full_graph_params,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.utils import is_drafter_moe_model, use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -65,6 +66,16 @@ def dispatch_draft_prefill_cg_and_sync_dp(manager, num_reqs, num_tokens, uniform
 
 def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
     """Capture uniform PCP draft forwards, keeping mixed prefills eager/PW."""
+    if get_ascend_device_type() == AscendDeviceType.A2 and cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL:
+        # A2 records MoE all-to-all dispatch (npu_moe_distribute_dispatch_v2)
+        # through an AI Core scalar buffer that is out of bounds inside a FULL
+        # mixed graph, so draft prefill capture aborts the ranks. Keep draft
+        # decode graphs and drop only the mixed (prefill) FULL capture.
+        return (
+            CUDAGraphMode.FULL_AND_PIECEWISE
+            if cudagraph_mode.has_piecewise_cudagraphs()
+            else CUDAGraphMode.FULL_DECODE_ONLY
+        )
     if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
         return cudagraph_mode
     if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
