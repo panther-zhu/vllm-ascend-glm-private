@@ -97,6 +97,21 @@ def test_glm52_shared_layer_skips_indexer_init():
     )
 
 
+def test_glm54_coda_uses_checkpoint_indexer_type():
+    indexer_types = ["full"] * 78
+    indexer_types[54] = "shared"
+    config = _config(
+        model_type="glm_loop_text",
+        num_hidden_layers=106,
+        loop_physical_num_hidden_layers=78,
+        loop_start_layer=26,
+        loop_end_layer=54,
+        indexer_types=indexer_types,
+    )
+    assert _should_skip_indexer_init(config, "model.layers.82.self_attn", skip_topk=True)
+    assert not _should_skip_indexer_init(config, "model.layers.83.self_attn", skip_topk=True)
+
+
 def test_mtp_layer_keeps_indexer():
     indexer_types = ["full"] * 80 + ["shared"]
     assert not _should_skip_indexer_init(

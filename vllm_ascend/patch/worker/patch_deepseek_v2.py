@@ -39,6 +39,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
+from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
 from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
 from vllm_ascend.worker.v2 import pp_transport
@@ -56,10 +57,11 @@ def _should_skip_indexer_init(
     if not skip_topk:
         return False
 
-    layer_id = extract_layer_index(prefix)
     if is_mtp_layer(config, prefix):
         return False
 
+    checkpoint_prefix = indexer_checkpoint_prefix(prefix, config)
+    layer_id = extract_layer_index(checkpoint_prefix)
     # GLM-5.2 describes checkpoint-level shared indexers explicitly. Runtime
     # IndexCache overrides on GLM-5.1 only skip top-k computation; its
     # checkpoint still contains an Indexer for every layer.
