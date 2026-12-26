@@ -313,6 +313,10 @@ def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_pre
     assert get_hardware_profile(device_type).minimax_m3_gbsa_bf16_softmax_precision == expected_precision
 
 
+def test_a2_skips_glm54_target_rot_weight() -> None:
+    assert get_hardware_profile(AscendDeviceType.A2).skip_glm54_target_rot_weight is True
+
+
 def test_current_hardware_profile_uses_device_config() -> None:
     expected_profile = get_hardware_profile(get_device_config()._device_type)
 
