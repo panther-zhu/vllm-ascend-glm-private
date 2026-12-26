@@ -23,6 +23,53 @@ from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tens
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
+def _hisparse_manager_block_view(kv_cache: torch.Tensor, hisparse_block_stride: int, num_blocks: int) -> torch.Tensor:
+    """Expose a HiSparse dense physical-page cache one row per manager block.
+
+    HiSparse binds non-C8 Indexer and packed Loop Window caches over the shared
+    slab as dense page views: logical block ``b`` starts at physical page
+    ``b * stride`` and the view spans ``(num_blocks - 1) * stride + 1`` pages.
+    Upstream ``KVBlockZeroer`` zeroes manager blocks and asserts
+    ``shape[0] % num_blocks == 0``, so collapse the dense pages back to
+    ``num_blocks`` rows whose stride jumps over the neighboring layers' pages
+    instead of widening the zeroed span.
+    """
+    if hisparse_block_stride <= 1 or kv_cache.shape[0] == num_blocks:
+        return kv_cache
+    expected_pages = (num_blocks - 1) * hisparse_block_stride + 1
+    if kv_cache.shape[0] != expected_pages:
+        raise ValueError(
+            f"HiSparse dense cache has {kv_cache.shape[0]} physical pages, expected {expected_pages} "
+            f"for num_blocks={num_blocks} and hisparse_block_stride={hisparse_block_stride}."
+        )
+    return kv_cache.as_strided(
+        (num_blocks, *kv_cache.shape[1:]),
+        (kv_cache.stride(0) * hisparse_block_stride, *kv_cache.stride()[1:]),
+        kv_cache.storage_offset(),
+    )
+
+
+def _collapse_hisparse_dense_views(kv_cache: Any, hisparse_block_stride: int, num_blocks: int) -> Any:
+    """Collapse every tensor component of a HiSparse dense binding to manager blocks."""
+    if isinstance(kv_cache, torch.Tensor):
+        return _hisparse_manager_block_view(kv_cache, hisparse_block_stride, num_blocks)
+    if isinstance(kv_cache, tuple):
+        return tuple(
+            _hisparse_manager_block_view(component, hisparse_block_stride, num_blocks)
+            if isinstance(component, torch.Tensor)
+            else component
+            for component in kv_cache
+        )
+    if isinstance(kv_cache, list):
+        return [
+            _hisparse_manager_block_view(component, hisparse_block_stride, num_blocks)
+            if isinstance(component, torch.Tensor)
+            else component
+            for component in kv_cache
+        ]
+    return kv_cache
+
+
 class AscendV2KVBlockZeroer(KVBlockZeroer):
     """Zero V2 caches whose forward-context binding is a tensor tuple/list.
 
@@ -64,6 +111,10 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if getattr(layer, "hisparse_manager_block_size", 0) > 128:
                     kv_cache = hisparse_indexer_zero_views(kv_cache, layer)
                     manager_indexers.add(layer_name)
+                # HiSparse binds dense physical-page views; zero manager blocks.
+                hisparse_block_stride = getattr(layer, "hisparse_block_stride", 1) or 1
+                if hisparse_block_stride > 1:
+                    kv_cache = _collapse_hisparse_dense_views(kv_cache, hisparse_block_stride, num_blocks)
                 if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache
