@@ -1774,7 +1774,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for group_id in self.glm54_window_groups:
             selected = masks[group_id]
             masks[group_id] = [
-                block_id > 0 and (selected is None or i >= len(selected) or selected[i])
+                bool(block_id > 0 and (selected is None or i >= len(selected) or selected[i]))
                 for i, block_id in enumerate(block_ids[group_id])
             ]
         request.store_masks = tuple(masks)
